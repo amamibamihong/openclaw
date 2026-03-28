@@ -408,6 +408,31 @@ export function createOpenAIDefaultTransportWrapper(baseStreamFn: StreamFn | und
       transport: options?.transport ?? "auto",
       openaiWsWarmup: typedOptions?.openaiWsWarmup ?? false,
     } as SimpleStreamOptions;
+
+    // For openai-completions (chat/completions) stream requests, inject
+    // stream_options.include_usage=true so token usage is reported in the final chunk.
+    if (model.api === "openai-completions") {
+      const originalOnPayload = mergedOptions.onPayload;
+      mergedOptions.onPayload = (payload) => {
+        if (payload && typeof payload === "object") {
+          const payloadObj = payload as Record<string, unknown>;
+          if (payloadObj.stream_options === undefined) {
+            payloadObj.stream_options = { include_usage: true };
+          } else if (
+            payloadObj.stream_options &&
+            typeof payloadObj.stream_options === "object" &&
+            !Array.isArray(payloadObj.stream_options)
+          ) {
+            const streamOpts = payloadObj.stream_options as Record<string, unknown>;
+            if (streamOpts.include_usage === undefined) {
+              streamOpts.include_usage = true;
+            }
+          }
+        }
+        return originalOnPayload?.(payload, model);
+      };
+    }
+
     return underlying(model, context, mergedOptions);
   };
 }

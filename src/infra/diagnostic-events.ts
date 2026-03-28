@@ -147,6 +147,61 @@ export type DiagnosticToolLoopEvent = DiagnosticBaseEvent & {
   pairedToolName?: string;
 };
 
+export type DiagnosticLlmCallEvent = DiagnosticBaseEvent & {
+  type: "llm.call";
+  sessionKey?: string;
+  sessionId?: string;
+  channel?: string;
+  /** Provider name, e.g. "anthropic", "openai" */
+  provider?: string;
+  /** Model identifier, e.g. "claude-opus-4-6", "gpt-4o" */
+  model?: string;
+  /** LLM operation name, e.g. "chat" */
+  operation?: string;
+  /** Run identifier */
+  runId?: string;
+  /** Duration of this specific LLM call in milliseconds */
+  durationMs?: number;
+  /** Token usage for this call */
+  usage?: {
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    total?: number;
+  };
+  /** Input messages (serialized as JSON string for redaction) */
+  inputMessages?: string;
+  /** Output messages (serialized as JSON string for redaction) */
+  outputMessages?: string;
+  /** Error message if the call failed */
+  error?: string;
+  /** Finish reasons array */
+  finishReasons?: string[];
+};
+
+export type DiagnosticToolCallEvent = DiagnosticBaseEvent & {
+  type: "tool.call";
+  sessionKey?: string;
+  sessionId?: string;
+  /** Run identifier */
+  runId?: string;
+  /** Tool name */
+  toolName: string;
+  /** Tool call identifier */
+  toolCallId: string;
+  /** Tool input parameters (serialized as JSON string for redaction) */
+  input?: string;
+  /** Tool output (serialized as JSON string for redaction) */
+  output?: string;
+  /** Whether this was an error result */
+  isError?: boolean;
+  /** Duration of the tool call in milliseconds */
+  durationMs?: number;
+  /** Error message if isError */
+  error?: string;
+};
+
 export type DiagnosticEventPayload =
   | DiagnosticUsageEvent
   | DiagnosticWebhookReceivedEvent
@@ -160,7 +215,9 @@ export type DiagnosticEventPayload =
   | DiagnosticLaneDequeueEvent
   | DiagnosticRunAttemptEvent
   | DiagnosticHeartbeatEvent
-  | DiagnosticToolLoopEvent;
+  | DiagnosticToolLoopEvent
+  | DiagnosticLlmCallEvent
+  | DiagnosticToolCallEvent;
 
 export type DiagnosticEventInput = DiagnosticEventPayload extends infer Event
   ? Event extends DiagnosticEventPayload

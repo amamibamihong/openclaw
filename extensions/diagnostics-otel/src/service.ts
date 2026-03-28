@@ -1,4 +1,5 @@
 import { metrics, trace, SpanStatusCode } from "@opentelemetry/api";
+import type { Span } from "@opentelemetry/api";
 import type { SeverityNumber } from "@opentelemetry/api-logs";
 import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-proto";
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-proto";
@@ -10,7 +11,13 @@ import { NodeSDK } from "@opentelemetry/sdk-node";
 import { ParentBasedSampler, TraceIdRatioBasedSampler } from "@opentelemetry/sdk-trace-base";
 import { ATTR_SERVICE_NAME } from "@opentelemetry/semantic-conventions";
 import type { DiagnosticEventPayload, OpenClawPluginService } from "../api.js";
-import { onDiagnosticEvent, redactSensitiveText, registerLogTransport } from "../api.js";
+import {
+  onDiagnosticEvent,
+  onAgentEvent,
+  redactSensitiveText,
+  registerLogTransport,
+} from "../api.js";
+import type { AgentEventPayload } from "../api.js";
 
 const DEFAULT_SERVICE_NAME = "openclaw";
 
@@ -372,6 +379,17 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
         return span;
       };
 
+      // Pending tool spans: toolCallId -> { span, startTime }
+      const pendingToolSpans = new Map<string, { span: Span; startTime: number }>();
+
+      const safeJsonSerialize = (value: unknown): string => {
+        try {
+          return JSON.stringify(value);
+        } catch {
+          return String(value);
+        }
+      };
+
       const recordModelUsage = (evt: Extract<DiagnosticEventPayload, { type: "model.usage" }>) => {
         const attrs = {
           "openclaw.channel": evt.channel ?? "unknown",
@@ -421,6 +439,48 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
         if (!tracesEnabled) {
           return;
         }
+
+        // Build LLM span following OpenTelemetry gen_ai semantic conventions
+        // Span name: "chat <model>" per https://opentelemetry.io/docs/specs/semconv/gen-ai/
+        const providerName = evt.provider ?? "unknown";
+        const modelName = evt.model ?? "unknown";
+        const spanName = `chat ${modelName}`;
+
+        // Prefer lastCallUsage (single call) over cumulative usage for the LLM span
+        const callUsage = evt.lastCallUsage ?? usage;
+
+        const llmSpanAttrs: Record<string, string | number> = {
+          "gen_ai.operation.name": "chat",
+          "gen_ai.request.model": modelName,
+          "gen_ai.provider.name": providerName,
+        };
+
+        if (callUsage.input != null) {
+          llmSpanAttrs["gen_ai.usage.input_tokens"] = callUsage.input;
+        }
+        if (callUsage.output != null) {
+          llmSpanAttrs["gen_ai.usage.output_tokens"] = callUsage.output;
+        }
+        if (callUsage.cacheRead != null) {
+          llmSpanAttrs["gen_ai.usage.cache_read_input_tokens"] = callUsage.cacheRead;
+        }
+        if (callUsage.cacheWrite != null) {
+          llmSpanAttrs["gen_ai.usage.cache_creation_input_tokens"] = callUsage.cacheWrite;
+        }
+        if (evt.sessionKey) {
+          llmSpanAttrs["openclaw.sessionKey"] = evt.sessionKey;
+        }
+        if (evt.sessionId) {
+          llmSpanAttrs["openclaw.sessionId"] = evt.sessionId;
+        }
+        if (evt.channel) {
+          llmSpanAttrs["openclaw.channel"] = evt.channel;
+        }
+
+        const llmSpan = spanWithDuration(spanName, llmSpanAttrs, evt.durationMs);
+        llmSpan.end();
+
+        // Legacy span for backward compatibility
         const spanAttrs: Record<string, string | number> = {
           ...attrs,
           "openclaw.sessionKey": evt.sessionKey ?? "",
@@ -532,6 +592,32 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
         if (!tracesEnabled) {
           return;
         }
+        // Root span: represents the entire message processing lifecycle
+        const rootSpanName = `process message ${evt.channel ?? "unknown"}`;
+        const rootSpanAttrs: Record<string, string | number> = {
+          "openclaw.channel": evt.channel ?? "unknown",
+          "openclaw.outcome": evt.outcome ?? "unknown",
+        };
+        addSessionIdentityAttrs(rootSpanAttrs, evt);
+        if (evt.chatId !== undefined) {
+          rootSpanAttrs["openclaw.chatId"] = String(evt.chatId);
+        }
+        if (evt.messageId !== undefined) {
+          rootSpanAttrs["openclaw.messageId"] = String(evt.messageId);
+        }
+        if (evt.reason) {
+          rootSpanAttrs["openclaw.reason"] = redactSensitiveText(evt.reason);
+        }
+        const rootSpan = spanWithDuration(rootSpanName, rootSpanAttrs, evt.durationMs);
+        if (evt.outcome === "error" && evt.error) {
+          rootSpan.setStatus({
+            code: SpanStatusCode.ERROR,
+            message: redactSensitiveText(evt.error),
+          });
+        }
+        rootSpan.end();
+
+        // Also emit legacy span
         const spanAttrs: Record<string, string | number> = { ...attrs };
         addSessionIdentityAttrs(spanAttrs, evt);
         if (evt.chatId !== undefined) {
@@ -655,6 +741,97 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
           );
         }
       });
+
+      // Subscribe to agent events to capture tool call spans
+      // (tool start/result events contain tool name, args, result)
+      if (tracesEnabled) {
+        const unsubscribeAgent = onAgentEvent((agentEvt: AgentEventPayload) => {
+          try {
+            if (agentEvt.stream !== "tool") {
+              return;
+            }
+            const data = agentEvt.data as Record<string, unknown>;
+            const phase = data.phase as string | undefined;
+            const toolName = typeof data.name === "string" ? data.name : "unknown";
+            const toolCallId = typeof data.toolCallId === "string" ? data.toolCallId : "";
+            const spanKey = `${agentEvt.runId}:${toolCallId}`;
+
+            if (phase === "start") {
+              // Start tool span with gen_ai MCP semconv attributes
+              const toolSpanAttrs: Record<string, string | number> = {
+                "gen_ai.tool.name": toolName,
+                "gen_ai.operation.name": "execute_tool",
+              };
+              if (toolCallId) {
+                toolSpanAttrs["gen_ai.tool.call.id"] = toolCallId;
+              }
+              if (agentEvt.sessionKey) {
+                toolSpanAttrs["openclaw.sessionKey"] = agentEvt.sessionKey;
+              }
+              if (agentEvt.runId) {
+                toolSpanAttrs["openclaw.runId"] = agentEvt.runId;
+              }
+              // Record tool input arguments
+              if (data.args !== undefined) {
+                try {
+                  const argsStr = redactSensitiveText(safeJsonSerialize(data.args));
+                  toolSpanAttrs["gen_ai.tool.input"] = argsStr;
+                } catch {
+                  // ignore serialization errors
+                }
+              }
+
+              const toolSpan = tracer.startSpan(`execute_tool ${toolName}`, {
+                attributes: toolSpanAttrs,
+              });
+              pendingToolSpans.set(spanKey, { span: toolSpan, startTime: Date.now() });
+            } else if (phase === "result") {
+              const pending = pendingToolSpans.get(spanKey);
+              pendingToolSpans.delete(spanKey);
+
+              const isError = Boolean(data.isError);
+              const result = data.result;
+
+              if (pending) {
+                const { span: toolSpan } = pending;
+                // Record tool output result
+                if (result !== undefined) {
+                  try {
+                    const resultStr = redactSensitiveText(safeJsonSerialize(result));
+                    toolSpan.setAttribute("gen_ai.tool.output", resultStr);
+                  } catch {
+                    // ignore serialization errors
+                  }
+                }
+                if (isError) {
+                  const errorMsg =
+                    typeof data.error === "string" ? data.error : "tool execution failed";
+                  toolSpan.setStatus({
+                    code: SpanStatusCode.ERROR,
+                    message: redactSensitiveText(errorMsg),
+                  });
+                  toolSpan.setAttribute("error.type", "tool_error");
+                }
+                toolSpan.end();
+              }
+            }
+          } catch (err) {
+            ctx.logger.error(`diagnostics-otel: agent event handler failed: ${formatError(err)}`);
+          }
+        });
+
+        // Wrap the original unsubscribe to also unsubscribe the agent listener
+        const originalUnsubscribe = unsubscribe;
+        unsubscribe = () => {
+          originalUnsubscribe?.();
+          unsubscribeAgent();
+          // End any pending tool spans that were never completed
+          for (const [, pending] of pendingToolSpans) {
+            pending.span.end();
+          }
+          pendingToolSpans.clear();
+        };
+      }
 
       if (logsEnabled) {
         ctx.logger.info("diagnostics-otel: logs exporter enabled (OTLP/Protobuf)");
