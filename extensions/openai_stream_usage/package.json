@@ -1,0 +1,12 @@
+{
+  "name": "@openclaw/openai_stream_usage",
+  "version": "2026.3.22",
+  "private": true,
+  "description": "OpenClaw OpenAI stream usage plugin",
+  "type": "module",
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

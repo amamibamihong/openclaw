@@ -1,0 +1,11 @@
+{
+  "id": "openai_stream_usage",
+  "name": "OpenAI Stream Usage",
+  "version": "1.0.0",
+  "description": "Globally injects stream_options: { include_usage: true } for all openai-completions API calls.",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}
